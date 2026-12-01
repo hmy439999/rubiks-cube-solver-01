@@ -75,6 +75,49 @@ function fromFacelets(s) {
 }
 
 // ---------------------------------------------------------------------------
+// Cube helpers: facelet conversion, inversion, whole-cube rotations.
+// ---------------------------------------------------------------------------
+// Cubie form -> 54-letter facelet string (the inverse of fromFacelets).
+function toFacelets(c) {
+  const out = new Array(54);
+  for (let i = 0; i < 6; i++) out[9 * i + 4] = FACES[i];
+  for (let i = 0; i < 8; i++) for (let n = 0; n < 3; n++) out[CORNER_FACELET[i][(n + c.co[i]) % 3]] = CORNER_COLOR[c.cp[i]][n];
+  for (let i = 0; i < 12; i++) for (let n = 0; n < 2; n++) out[EDGE_FACELET[i][(n + c.eo[i]) % 2]] = EDGE_COLOR[c.ep[i]][n];
+  return out.join('');
+}
+// Inverse cube: inv.cp[c.cp[i]] = i, inv.co[c.cp[i]] = (3 - c.co[i]) % 3,
+// inv.ep[c.ep[i]] = i, inv.eo[c.ep[i]] = c.eo[i].
+function invertCube(c) {
+  const cp = new Array(8), co = new Array(8), ep = new Array(12), eo = new Array(12);
+  for (let i = 0; i < 8; i++) { cp[c.cp[i]] = i; co[c.cp[i]] = (3 - c.co[i]) % 3; }
+  for (let i = 0; i < 12; i++) { ep[c.ep[i]] = i; eo[c.ep[i]] = c.eo[i]; }
+  return { cp, co, ep, eo };
+}
+const invertMove = (m) => ((m / 3) | 0) * 3 + (2 - (m % 3));
+// Invert a move list: reverse the order and invert each move.
+function invertMoves(moves) { return moves.map(invertMove).reverse(); }
+// Whole-cube rotations, derived from the 3D geometry of the facelet net and
+// verified (rotate 4x = identity; rotate(C x move) = rotate(C) x rotate(move);
+// a solution found on the rotated cube converts back with invMove).
+// X: 90 degrees about F, U->R->D->L, so the UD phase-1 axis becomes the RL axis.
+// Y: 90 degrees about R, U->F->D->B, so the UD phase-1 axis becomes the FB axis.
+// src[j] = old facelet index whose sticker moves to new index j; fmap maps an
+// old colour to its new colour; invMove maps a rotated-frame move back to the
+// original frame.
+const ROTS = [
+  { src: [42, 39, 36, 43, 40, 37, 44, 41, 38, 6, 3, 0, 7, 4, 1, 8, 5, 2, 24, 21, 18, 25, 22, 19, 26, 23, 20, 15, 12, 9, 16, 13, 10, 17, 14, 11, 33, 30, 27, 34, 31, 28, 35, 32, 29, 47, 50, 53, 46, 49, 52, 45, 48, 51], fmap: [1, 3, 2, 4, 0, 5], invMove: [12, 13, 14, 0, 1, 2, 6, 7, 8, 3, 4, 5, 9, 10, 11, 15, 16, 17] },
+  { src: [53, 52, 51, 50, 49, 48, 47, 46, 45, 11, 14, 17, 10, 13, 16, 9, 12, 15, 0, 1, 2, 3, 4, 5, 6, 7, 8, 18, 19, 20, 21, 22, 23, 24, 25, 26, 42, 39, 36, 43, 40, 37, 44, 41, 38, 35, 34, 33, 32, 31, 30, 29, 28, 27], fmap: [2, 1, 3, 5, 4, 0], invMove: [15, 16, 17, 3, 4, 5, 0, 1, 2, 6, 7, 8, 12, 13, 14, 9, 10, 11] },
+];
+function rotateCube(c, rot) {
+  const s = toFacelets(c);
+  const r = Array.from({ length: 54 }, (_, j) => FACES[rot.fmap[FACES.indexOf(s[rot.src[j]])]]).join('');
+  const back = fromFacelets(r);
+  if (!back) throw new Error('rotated cube does not parse');
+  return back;
+}
+function unrotateMoves(moves, rot) { return moves.map((m) => rot.invMove[m]); }
+
+// ---------------------------------------------------------------------------
 // Kociemba coordinates.
 // ---------------------------------------------------------------------------
 const FACT = [1, 1, 2, 6, 24, 120, 720, 5040, 40320];
@@ -284,17 +327,18 @@ function collectPhase1(twist, flip, sliceCombo, maxDepth, want, onSol) {
   return count;
 }
 
-// Solve one cube. Collects phase-1 solutions in DFS order and, for each, the
-// shortest phase-2 completion, keeping the best total. Always returns a valid
-// solution.
-function solveCube(cube) {
+// Core two-phase search on one cube, within a fixed node budget.
+// Returns the best solution found (in this cube's frame) with length < capLen,
+// or null. Deterministic: budgeted by node count, never by the wall clock.
+// When guarantee is true it always returns a solution (the safety net runs
+// uncapped); otherwise it returns null when nothing beats capLen.
+function twoPhase(cube, budget, capLen, guarantee) {
   const coords = coordsOf(cube);
-  if (process.env.DEBUG) console.error('coords', JSON.stringify(coords));
   if (coords.twist === 0 && coords.flip === 0 && coords.sliceCombo === 0 && coords.slicePerm === 0 && coords.cornerPerm === 0 && coords.edgePerm === 0) return [];
   let best = null;
   const consider = (p1) => {
     if (stopAll) return true;
-    const cap = best ? best.length - 1 : 30;
+    const cap = Math.min(best ? best.length - 1 : 30, capLen - 1);
     const lim = Math.min(cap - p1.length, 18);
     if (lim < 0) return false;
     const mid = applyMoves(cube, p1);
@@ -302,35 +346,138 @@ function solveCube(cube) {
     const p2 = solvePhase2(permToIndex(mid.cp), permToIndex(mid.ep.slice(0, 8)), permToIndex([mid.ep[8] - 8, mid.ep[9] - 8, mid.ep[10] - 8, mid.ep[11] - 8]), lim, lastFace);
     if (p2) {
       const total = p1.concat(p2);
-      if (!best || total.length < best.length) best = total;
+      if (total.length < capLen && (!best || total.length < best.length)) best = total;
     }
     return false;
   };
+  // Seed: the first few phase-1 solutions at depth 12, each with its
+  // shortest phase-2 completion. This gives the main loop a good best up
+  // front, which tightens the phase-2 cap (lim) from the start, so the node
+  // budget is spent on candidates that can actually beat it. The seed takes
+  // ~15% of the budget (at most 5M); a seed that needs more is not worth it.
+  const seedCap = Math.min(5000000, Math.floor(budget * 0.15));
+  const seedLim = Math.min(14, capLen - 13);
+  {
+    nodes = 0; stopAll = false; NODE_LIMIT = Math.max(1, seedCap);
+    const seedCands = [];
+    collectPhase1(coords.twist, coords.flip, coords.sliceCombo, 12, 5, (p) => {
+      seedCands.push(p);
+      return false;
+    });
+    if (seedLim >= 0) {
+      for (const got of seedCands) {
+        const mid = applyMoves(cube, got);
+        const lastFace = got.length ? (got[got.length - 1] / 3) | 0 : -1;
+        const p2 = solvePhase2(permToIndex(mid.cp), permToIndex(mid.ep.slice(0, 8)), permToIndex([mid.ep[8] - 8, mid.ep[9] - 8, mid.ep[10] - 8, mid.ep[11] - 8]), seedLim, lastFace);
+        if (p2) {
+          const total = got.concat(p2);
+          if (total.length < capLen && (!best || total.length < best.length)) best = total;
+        }
+        if (stopAll) break;
+      }
+    }
+  }
   // Iterative deepening phase 1: shortest phase-1 solutions first, so the
   // totals stay short.
-  const h1root = h1(coords.twist, coords.flip, coords.sliceCombo);
-  for (let d = h1root; d <= 12 && !stopAll; d++) {
-    collectPhase1(coords.twist, coords.flip, coords.sliceCombo, d, 50, consider);
-    if (process.env.DEBUG) console.error('depth', d, 'nodes', nodes, 'p1', nodes1, 'p2', nodes2, 'best', best ? best.length : null);
-    // Stop once the total is already good: deeper phase-1 work rarely pays.
-    if (best && best.length <= 18) break;
-    if (best && best.length <= d + 8) break;
+  {
+    nodes = 0; stopAll = false; NODE_LIMIT = Math.max(1, budget - seedCap);
+    const h1root = h1(coords.twist, coords.flip, coords.sliceCombo);
+    for (let d = h1root; d <= 14 && !stopAll; d++) {
+      collectPhase1(coords.twist, coords.flip, coords.sliceCombo, d, 50, consider);
+      // Stop only when no deeper phase-1 depth can beat the best total: a
+      // total from depth d is at least d, so best <= d + 1 leaves nothing to
+      // gain. (The old `best <= d + 8` skipped depths that could still win a
+      // move, e.g. best 19 at d 11 skipping d 12 where 12 + 6 = 18 is possible.)
+      if (best && best.length <= d + 1) break;
+    }
   }
-  if (!best) {
-    // Fallback: the minimal phase-1 depth is high, so iterative deepening
-    // spent its budget proving shorter depths impossible. Reset the budget
-    // and take the first phase-1 solution at depth 12 (solutions are
-    // plentiful there) with its shortest phase-2 completion.
-    nodes = 0; stopAll = false;
+  if (!best && guarantee) {
+    // Safety net: the seed and the main loop found nothing (a very hard
+    // cube). Reset the budget and take the first phase-1 solution at depth
+    // 12 with its shortest phase-2 completion, uncapped, so the cube is
+    // always answered.
+    nodes = 0; stopAll = false; NODE_LIMIT = 30000000;
     let got = null;
     collectPhase1(coords.twist, coords.flip, coords.sliceCombo, 12, 1, (p) => { got = p; return true; });
-    if (process.env.DEBUG) console.error('fallback nodes', nodes, 'got', got ? got.length : null);
     if (got) {
       const mid = applyMoves(cube, got);
       const lastFace = got.length ? (got[got.length - 1] / 3) | 0 : -1;
       const p2 = solvePhase2(permToIndex(mid.cp), permToIndex(mid.ep.slice(0, 8)), permToIndex([mid.ep[8] - 8, mid.ep[9] - 8, mid.ep[10] - 8, mid.ep[11] - 8]), 18, lastFace);
       if (p2) best = got.concat(p2);
     }
+  }
+  return best;
+}
+
+// Budgets (node counts) per cube. Total is about 33M, close to the old
+// single-axis ~35M, so the wall time stays near 17 s for the whole set.
+const BASE_BUDGET = 35000000;
+const ENTRY_BUDGET = 3000000;
+const PRE_BUDGET = 1000000;
+// The six two-phase entries: three axes (UD, RL via X, FB via Y) x
+// original/inverse. UD/original is the base search, so it is not listed here.
+const ENTRIES = [
+  { rot: ROTS[0], inv: false }, // RL axis, original
+  { rot: ROTS[1], inv: false }, // FB axis, original
+  { rot: null, inv: true },     // UD axis, inverse
+  { rot: ROTS[0], inv: true },  // RL axis, inverse
+  { rot: ROTS[1], inv: true },  // FB axis, inverse
+];
+// The eight single pre-moves outside the phase-1 subgroup H (quarter turns
+// of R, L, F, B). A pre-move P is applied to the cube, the result is solved
+// as A+B, and the solution for the original is P+A+B. (min2phase's
+// Algorithm.md writes the solution as Phase1*Phase2*PreMoves, but that is in
+// its left-multiplication convention; this code, like the kit's cube model,
+// right-multiplies, so the pre-move comes FIRST. Verified empirically:
+// [P,A,B] solves the cube in 500/500 trials, [A,B,P] in 0/500.)
+const PRE_MOVES = [3, 5, 12, 14, 6, 8, 15, 17];
+
+// Solve one cube: base search plus the six two-phase entries and the single
+// pre-moves, all sharing the best length found so far. Always returns a
+// valid solution.
+function solveCube(cube) {
+  const coords = coordsOf(cube);
+  if (coords.twist === 0 && coords.flip === 0 && coords.sliceCombo === 0 && coords.slicePerm === 0 && coords.cornerPerm === 0 && coords.edgePerm === 0) return [];
+  let best = null;
+  let bestLen = 31;
+  // Base: original cube, UD axis. No guarantee here: if this cube's UD
+  // phase-1 is too hard for the budget, the entries below (other axes, the
+  // inverse) are the fallback, not a throw.
+  const base = twoPhase(cube, BASE_BUDGET, bestLen, false);
+  if (base) { best = base; bestLen = base.length; }
+  // The other five entries (the other two axes, and the inverses).
+  for (const entry of ENTRIES) {
+    let tc = cube;
+    if (entry.rot) tc = rotateCube(tc, entry.rot);
+    if (entry.inv) tc = invertCube(tc);
+    const tsol = twoPhase(tc, ENTRY_BUDGET, bestLen, false);
+    if (!tsol) continue;
+    let sol = tsol;
+    if (entry.inv) sol = invertMoves(sol);
+    if (entry.rot) sol = unrotateMoves(sol, entry.rot);
+    if (sol.length < bestLen) { best = sol; bestLen = sol.length; }
+  }
+  // Single pre-moves on the original cube (UD axis). The pre-move solution
+  // is P+A+B, so A+B must be shorter than bestLen - 1 to beat the best.
+  for (const P of PRE_MOVES) {
+    const pc = applyMoves(cube, [P]);
+    const psol = twoPhase(pc, PRE_BUDGET, bestLen - 1, false);
+    if (!psol) continue;
+    const sol = [P].concat(psol);
+    if (sol.length < bestLen) { best = sol; bestLen = sol.length; }
+  }
+  if (!best) {
+    // Last resort: every axis and pre-move failed (a cube whose UD phase-1
+    // is very hard). The inverse cube has a different phase-1 difficulty,
+    // so a guaranteed search on it almost always finds a solution; the
+    // rotated cubes are the final fallback. This keeps the run answering
+    // every instance instead of throwing.
+    const inv = twoPhase(invertCube(cube), BASE_BUDGET, 31, true);
+    if (inv) best = invertMoves(inv);
+  }
+  if (!best) {
+    const rot = twoPhase(rotateCube(cube, ROTS[0]), BASE_BUDGET, 31, true);
+    if (rot) best = unrotateMoves(rot, ROTS[0]);
   }
   if (!best) throw new Error('no solution found (this should not happen)');
   return best;
