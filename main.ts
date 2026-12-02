@@ -166,11 +166,14 @@ function h1(twist, flip, sliceCombo) {
   const a = twistPrun[twist], b = flipPrun[flip], c = sliceComboPrun[sliceCombo];
   return a > b ? (a > c ? a : c) : (b > c ? b : c);
 }
-// Phase-2 heuristic: distance to solved inside the subgroup.
+// Phase-2 heuristic: distance to solved inside the subgroup, from the joint
+// pruning tables (corner-perm x slice-perm and edge-perm x slice-perm).
+// Each joint distance is >= the corresponding single-coordinate distances,
+// so this is a stronger admissible heuristic than the old max of three.
 function h2(cornerPerm, edgePerm, slicePerm) {
-  const a = cornerPrun[cornerPerm], b = edgePrun[edgePerm], c = slicePermPrun[slicePerm];
-  const m = a > b ? a : b;
-  return m > c ? m : c;
+  const a = cpSpPrun[cornerPerm * 24 + slicePerm];
+  const b = epSpPrun[edgePerm * 24 + slicePerm];
+  return a > b ? a : b;
 }
 
 // ---------------------------------------------------------------------------
@@ -245,6 +248,36 @@ function buildP2IndexMoves() {
   return { corner, edge, slice };
 }
 const P2IDX = buildP2IndexMoves();
+
+// Joint phase-2 pruning tables: (corner perm x slice perm) and
+// (edge perm x slice perm), each 40320 x 24 = 967,680 entries, built by BFS
+// at startup from the P2IDX move tables (never stored as files, so the repo
+// stays under 1 MiB). A phase-2 move k sends (cp, sl) to
+// (P2IDX.corner[cp*10+k], P2IDX.slice[sl*10+k]); same for edges. BFS order
+// is fixed (queue FIFO, moves 0..9), so the tables are deterministic.
+// 255 = unreached (the reachability check must find none).
+function buildJointPrun(permTable) {
+  const N = 40320 * 24;
+  const dist = new Uint8Array(N).fill(255);
+  const queue = new Int32Array(N);
+  let head = 0, tail = 0;
+  dist[0] = 0;
+  queue[tail++] = 0;
+  while (head < tail) {
+    const s = queue[head++];
+    const d = dist[s] + 1;
+    const cp = (s / 24) | 0;
+    const sl = s - cp * 24;
+    const cpBase = cp * 10, slBase = sl * 10;
+    for (let k = 0; k < 10; k++) {
+      const ns = permTable[cpBase + k] * 24 + P2IDX.slice[slBase + k];
+      if (dist[ns] === 255) { dist[ns] = d; queue[tail++] = ns; }
+    }
+  }
+  return dist;
+}
+const cpSpPrun = buildJointPrun(P2IDX.corner);
+const epSpPrun = buildJointPrun(P2IDX.edge);
 function applyMoves(c, moves) {
   let cp = c.cp.slice(), co = c.co.slice(), ep = c.ep.slice(), eo = c.eo.slice();
   for (const m of moves) {
